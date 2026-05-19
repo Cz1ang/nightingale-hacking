@@ -81,7 +81,15 @@ skStreamListener.prototype = {
     var prefService = Cc["@mozilla.org/preferences-service;1"]
                         .getService(Ci.nsIPrefService);
     var prefs = prefService.getBranch("extensions.concerts.");
-    if (aStatusCode == Components.results.NS_OK) {
+    var httpStatus = 0;
+    try {
+      var httpChannel = aReq.QueryInterface(Ci.nsIHttpChannel);
+      httpStatus = httpChannel.responseStatus;
+    } catch (e) {
+      // Non-HTTP channels do not expose responseStatus.
+    }
+    if (aStatusCode == Components.results.NS_OK &&
+        (httpStatus == 0 || httpStatus < 400)) {
       if (this.callback == 0) {
         // flag that we succeeded
         prefs.setBoolPref("networkfailure", false);
@@ -506,7 +514,7 @@ Songkick.prototype = {
    * Initiates a concert data refresh for a given city.  This handles
    * the logic of checking to ensure updates aren't triggered too often,
    * or that multiple refreshes aren't occuring simultaneously.  It then
-   * sets up a gzip uncompressor channel (skStreamListener) and fires it.
+   * sets up a stream listener and fires it.
    *********************************************************************/
   refreshConcerts : function(async, city) {
     // Only allow asynchronous refreshes of the concert data every 48
@@ -536,10 +544,10 @@ Songkick.prototype = {
 
     // Set our URL to load
     //var city = this.prefs.getIntPref("city");
-    var url = "http://api-static.songkick.com/api/V2/concertdata.xml.gz" +
-              "?cityid=" + city + "&key=" +
-              (new SBStringBundle(CONCERTS_CONFIG_PROPS))
-               .get('SongkickAPIKey');
+    var apiKey = (new SBStringBundle(CONCERTS_CONFIG_PROPS))
+                   .get('SongkickAPIKey');
+    var url = "https://api.songkick.com/api/3.0/metro_areas/" + city +
+              "/calendar.json?apikey=" + apiKey + "&per_page=50";
     debugLog("refreshConcerts", "URL:" + url);
     debugLog("refreshConcerts", "Starting concert data refresh");
 
@@ -547,17 +555,6 @@ Songkick.prototype = {
 
     // Instantiate our stream listener
     var myListener = new skStreamListener(async, 0, this, city);
-
-    // Get the converter service
-    var converterService = Cc["@mozilla.org/streamConverters;1"]
-                             .getService(Ci.nsIStreamConverterService);
-
-    // Instantiate our gzip decompresser converter
-    var converter = converterService.asyncConvertData("gzip",
-                                       "uncompressed", myListener, null);
-    // Create our input channel to read the gzip'd XML database
-    var chan = Cc["@mozilla.org/network/input-stream-channel;1"].
-                 createInstance(Ci.nsIInputStreamChannel);
 
     // Get the IO service
     var ioService = Cc["@mozilla.org/network/io-service;1"]
@@ -567,12 +564,9 @@ Songkick.prototype = {
     // Create a channel from that URI
     var chan = ioService.newChannelFromURI(mtUri);
 
-    // Initiate the asynchronous open.  This will initiate the
-    // connection to Songkick, grab the gzip'd data and pass it to
-    // our gzip converter which will then call the skStreamListener,
-    // so our completion hook is fired in the skStreamListener's
-    // onStopRequest()
-    chan.asyncOpen(converter, null);
+    // Initiate the asynchronous open.  The v3 Songkick API returns JSON
+    // directly, so the stream listener can consume the response as-is.
+    chan.asyncOpen(myListener, null);
 
     return true;
   },
@@ -581,13 +575,104 @@ Songkick.prototype = {
    * Triggered by skStreamListener upon a successful channel close.
    * processConcerts is passed a boolean indicating whether it should
    * process asynchronously or not (if not, then it should update the UI
-   * using the displayCallback).  It's also passed the xmlData that the
-   * channel uncompressed from the gzip'd data.
+   * using the displayCallback).  It's also passed the concert data that the
+   * channel downloaded from Songkick.
    *********************************************************************/
   processConcerts : function(async, city, xmlData) {
     debugLog("processConcerts","Dispatching generator to process xmlData");
     debugLog("processConcerts","city code:" + city);
     pseudoThread(this.processConcertsGenerator(async, xmlData, city));
+  },
+  parseConcertData : function(rawData, cityID) {
+    if (/^\s*</.test(rawData)) {
+      // Use e4x to parse the legacy XML data.
+      rawData = rawData.replace('<?xml version="1.0" encoding="UTF-8"?>', "");
+      var x = new XML(rawData);
+      debugLog("processConcerts", "XML parsing complete");
+
+      var xmlConcerts = new Array();
+      for (let i in x.Concert) {
+        var concert = x.Concert[i];
+        var xmlArtists = new Array();
+        var artists = concert.Artists.Artist;
+        for (let j in artists) {
+          xmlArtists.push({
+            "name": artists[j].Name.toString(),
+            "artistURL": artists[j].SkArtistPage.toString()
+          });
+        }
+        xmlConcerts.push({
+          "concertID": concert.@id.toString(),
+          "concertDate": concert.Date.toString(),
+          "venue": concert.Venue.toString(),
+          "venueURL": concert.SkVenuePage.toString(),
+          "city": concert.City.toString(),
+          "title": concert.Title.toString(),
+          "concertURL": concert.SkConcertPage.toString(),
+          "tickets": concert.Tickets == "true",
+          "artists": xmlArtists
+        });
+      }
+
+      return {
+        "citypage": x.SkCityPage.toString(),
+        "concerts": xmlConcerts
+      };
+    }
+
+    var songkickData = this.json.decode(rawData);
+    var resultsPage = songkickData.resultsPage;
+    var events = new Array();
+    if (resultsPage &&
+        resultsPage.results &&
+        resultsPage.results.event) {
+      events = resultsPage.results.event;
+    }
+    if (!(events instanceof Array))
+      events = new Array(events);
+
+    var jsonConcerts = new Array();
+    var citypage = "https://www.songkick.com/metro-areas/" + cityID;
+    for (let i in events) {
+      var event = events[i];
+      var venue = event.venue || {};
+      var metroArea = venue.metroArea || {};
+      var jsonArtists = new Array();
+      var performances = event.performance || new Array();
+      if (!(performances instanceof Array))
+        performances = new Array(performances);
+
+      for (let j in performances) {
+        var performance = performances[j];
+        var artist = performance.artist || {};
+        if (artist.displayName) {
+          jsonArtists.push({
+            "name": artist.displayName,
+            "artistURL": artist.uri || ""
+          });
+        }
+      }
+
+      if (metroArea.uri)
+        citypage = metroArea.uri;
+
+      jsonConcerts.push({
+        "concertID": event.id,
+        "concertDate": event.start ? event.start.date : "",
+        "venue": venue.displayName || "",
+        "venueURL": venue.uri || "",
+        "city": metroArea.displayName || "",
+        "title": event.displayName || "",
+        "concertURL": event.uri || "",
+        "tickets": false,
+        "artists": jsonArtists
+      });
+    }
+
+    return {
+      "citypage": citypage,
+      "concerts": jsonConcerts
+    };
   },
   processConcertsGenerator : function(async, xmlData, cityID) {
     debugLog("processConcerts", "Initialised and created");
@@ -641,18 +726,16 @@ Songkick.prototype = {
 
     if (async)
       yield true;
-    // Use e4x to parse the XML data
-    xmlData = xmlData.replace('<?xml version="1.0" encoding="UTF-8"?>', "");
-    var x = new XML(xmlData);
-    debugLog("processConcerts", "XML parsing complete");
+    var concertData = this.parseConcertData(xmlData, cityID);
+    debugLog("processConcerts", "Concert data parsing complete");
 
     // Save our citypage so we can do deep-links back to Songkick
-    var citypage = x.SkCityPage;
+    var citypage = concertData.citypage;
     this.prefs.setCharPref("citypage", citypage);
 
     // Create an array to track the artists on tour
     var artistsOnTour = new Array();
-    var concertLength = x.Concert.length();
+    var concertLength = concertData.concerts.length;
     this.progress(this.strConcertFound + " " + concertLength + " " +
                   this.strConcertFoundP, 10);
 
@@ -668,35 +751,35 @@ Songkick.prototype = {
 
     // Iterate over each concert and add them to the database
     debugLog("processConcerts", "Beginning concert loop");
-    for (let i in x.Concert) {
-      var concert = x.Concert[i];
+    for (let i in concertData.concerts) {
+      var concert = concertData.concerts[i];
       this.progress(this.strProcessing + " " + (1+parseInt(i)) +
                     " " + this.strOf + " " + concertLength,
                     10+parseInt((i/concertLength)*90));
       yield true;
-      var concertID = concert.@id;
-      var concertDate = concert.Date;
+      var concertID = concert.concertID;
+      var concertDate = concert.concertDate;
       var timestamp;
       var year = concertDate.substr(0, 4);
       var month = concertDate.substr(5, 2);
       var day = concertDate.substr(8, 2);
       timestamp = Date.UTC(year,month-1,day,19,0,0)/1000;
-      var venue = concert.Venue.toString();
-      var venueURL = concert.SkVenuePage;
-      var city = concert.City;
-      var title = concert.Title.toString();
-      var concertURL = concert.SkConcertPage;
-      var tickets = concert.Tickets == "true";
+      var venue = concert.venue;
+      var venueURL = concert.venueURL;
+      var city = concert.city;
+      var title = concert.title;
+      var concertURL = concert.concertURL;
+      var tickets = concert.tickets;
 
       // The list of artists playing at this concert
       var artistList = new Array();
       var libraryArtistFound = 0;
       // Iterate over each artist, and add them to the database
-      var artists = concert.Artists.Artist;
+      var artists = concert.artists;
       for (let j in artists) {
         artistDbq.resetQuery();
-        var artist = artists[j].Name.toString();
-        var artistURL = artists[j].SkArtistPage;
+        var artist = artists[j].name;
+        var artistURL = artists[j].artistURL;
         var query = "insert or ignore into artists values (" +
                     "'" + artist.replace(/'/g, "''") + "', '" +
                     artistURL + "')";
@@ -724,7 +807,8 @@ Songkick.prototype = {
         ticketsAvail = 1;
       var query = "insert into concerts values (" + concertID +
                   ", " + timestamp + ", '" + venue.replace(/'/g, "''") +
-                  "', '" + city + "', '" + title.replace(/'/g, "''") +
+                  "', '" + city.replace(/'/g, "''") +
+                  "', '" + title.replace(/'/g, "''") +
                   "', '" + concertURL + "', '" + venueURL + "', '" +
                   ticketsAvail + "')";
       dbq.addQuery(query);
